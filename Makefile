@@ -14,7 +14,6 @@ $(OUTPUT_DIRECTORY)/uMyo.out: \
 SRC_FILES += \
   $(PROJ_DIR)/main.c \
   $(PROJ_DIR)/leds.c \
-  $(PROJ_DIR)/radio_functions.c \
   $(PROJ_DIR)/data_packing.c \
   $(PROJ_DIR)/urf_lib/urf_radio.c \
   $(PROJ_DIR)/urf_lib/urf_timer.c \
@@ -23,6 +22,7 @@ SRC_FILES += \
   $(PROJ_DIR)/urf_lib/urf_ble_encryption.c \
   $(PROJ_DIR)/urf_lib/urf_ble_smp_process.c \
   $(PROJ_DIR)/urf_lib/urf_ble_att_process.c \
+  $(PROJ_DIR)/urf_lib/urf_uart.c \
   $(SDK_ROOT)/gcc/gcc_startup_nrf52.S \
   $(SDK_ROOT)/system_nrf52.c \
 
