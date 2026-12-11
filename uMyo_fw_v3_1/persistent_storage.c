@@ -8,6 +8,17 @@
 // Above the OTA erase ceiling (bootloader erases 0x4000–0x3FFFF max), safe permanently
 #define NAME_STORAGE_PAGE_ADDRESS 0x40000
 
+// Flash is memory mapped from address 0. The simulator (sim/sim_storage.c) sets FLASH_BASE to
+// its flash array; on the device it is 0 and these are plain loads/stores.
+#ifndef FLASH_BASE
+#define FLASH_BASE 0
+#endif
+#define FLASH_U32(a) (*(volatile uint32_t *)(FLASH_BASE + (uintptr_t)(a)))
+#define FLASH_U8(a) (*(volatile uint8_t *)(FLASH_BASE + (uintptr_t)(a)))
+#ifndef FLASH_WRITE32
+#define FLASH_WRITE32(a, v) (FLASH_U32(a) = (v)) // a word program (NVMC CONFIG = WEN)
+#endif
+
 #define FLASH_READFLAG 0x00
 #define FLASH_WRITEFLAG 0x01
 #define FLASH_ERASEFLAG 0x02
@@ -43,7 +54,7 @@ void write_start()
 
 void write_word(uint32_t address, uint32_t value)
 {
-    *(uint32_t *)address = value;
+    FLASH_WRITE32(address, value);
     while (!NRF_NVMC->READY)
         ;
 }
@@ -69,7 +80,7 @@ sDevice_state read_current_state()
     while (cur_pos < records_cnt)
     {
         uint32_t addr = start_addr + cur_pos * record_size;
-        uint32_t val = *(uint32_t *)addr;
+        uint32_t val = FLASH_U32(addr);
         // we check only the first value, can't be all FF for a valid record
         if (val == 0xFFFFFFFF) // empty value -> previous one is good
         {
@@ -81,7 +92,7 @@ sDevice_state read_current_state()
         for (int n = 0; n < values_count; n++)
         {
             uint32_t addr = start_addr + cur_pos * record_size + n * 4;
-            uint32_t val = *(uint32_t *)addr;
+            uint32_t val = FLASH_U32(addr);
             prev_record[n] = val;
         }
         cur_pos++;
@@ -107,7 +118,7 @@ void update_current_state(sDevice_state state)
     while (cur_pos < records_cnt)
     {
         uint32_t addr = start_addr + cur_pos * record_size;
-        uint32_t val = *(uint32_t *)addr;
+        uint32_t val = FLASH_U32(addr);
         if (val == 0xFFFFFFFF) // empty value -> previous one is current state
         {
             int need_update = 0;
@@ -141,7 +152,7 @@ void update_current_state(sDevice_state state)
         for (int n = 0; n < values_count; n++)
         {
             uint32_t addr = start_addr + cur_pos * record_size + n * 4;
-            uint32_t val = *(uint32_t *)addr;
+            uint32_t val = FLASH_U32(addr);
             prev_record[n] = val;
         }
         cur_pos++;
@@ -177,10 +188,10 @@ void dev_name_read(char *out_name)
     while (cur_pos < records_cnt)
     {
         uint32_t addr = start_addr + cur_pos * record_size;
-        if (*(uint32_t *)addr == 0xFFFFFFFF)
+        if (FLASH_U32(addr) == 0xFFFFFFFF)
             break;
         for (int n = 0; n < DEVICE_NAME_LEN; n++)
-            prev[n] = *(uint8_t *)(addr + n);
+            prev[n] = FLASH_U8(addr + n);
         cur_pos++;
     }
     for (int n = 0; n < DEVICE_NAME_LEN; n++)
@@ -197,7 +208,7 @@ void dev_name_write(const char *name)
     while (cur_pos < records_cnt)
     {
         uint32_t addr = start_addr + cur_pos * record_size;
-        if (*(uint32_t *)addr == 0xFFFFFFFF)
+        if (FLASH_U32(addr) == 0xFFFFFFFF)
             break;
         cur_pos++;
     }
@@ -214,6 +225,71 @@ void dev_name_write(const char *name)
         for (int b = 0; b < 4; b++)
             word |= (uint32_t)(uint8_t)name[n * 4 + b] << (b * 8);
         write_word(write_addr + n * 4, word);
+    }
+    write_end();
+}
+
+// ---- erase planning (see persistent_storage.h) ----
+
+// First empty record slot of a wear-levelled page (records_cnt if the page is full)
+static int first_empty_record(uint32_t start_addr, int record_size, int records_cnt)
+{
+    int pos = 0;
+    while (pos < records_cnt && FLASH_U32(start_addr + pos * record_size) != 0xFFFFFFFF)
+        pos++;
+    return pos;
+}
+
+int state_write_needs_erase(void)
+{
+    uint32_t page_size = NRF_FICR->CODEPAGESIZE;
+    uint32_t start_addr = page_size * (STORAGE_PAGE_ADDRESS / page_size);
+    int records_cnt = page_size / sizeof(sDevice_state);
+    // same condition as update_current_state()
+    return first_empty_record(start_addr, sizeof(sDevice_state), records_cnt) >= records_cnt - 1;
+}
+
+int dev_name_write_needs_erase(void)
+{
+    uint32_t page_size = NRF_FICR->CODEPAGESIZE;
+    int records_cnt = page_size / DEVICE_NAME_LEN;
+    // same condition as dev_name_write()
+    return first_empty_record(NAME_STORAGE_PAGE_ADDRESS, DEVICE_NAME_LEN, records_cnt) >= records_cnt - 1;
+}
+
+void state_compact(int min_free_records)
+{
+    uint32_t page_size = NRF_FICR->CODEPAGESIZE;
+    uint32_t start_addr = page_size * (STORAGE_PAGE_ADDRESS / page_size);
+    int records_cnt = page_size / sizeof(sDevice_state);
+    int used = first_empty_record(start_addr, sizeof(sDevice_state), records_cnt);
+    if (used == 0 || records_cnt - used >= min_free_records)
+        return;
+    sDevice_state st = read_current_state();
+    erase_page(start_addr);
+    write_start();
+    for (int n = 0; n < (int)(sizeof(sDevice_state) / 4); n++)
+        write_word(start_addr + n * 4, st.values[n]);
+    write_end();
+}
+
+void dev_name_compact(int min_free_records)
+{
+    uint32_t page_size = NRF_FICR->CODEPAGESIZE;
+    int records_cnt = page_size / DEVICE_NAME_LEN;
+    int used = first_empty_record(NAME_STORAGE_PAGE_ADDRESS, DEVICE_NAME_LEN, records_cnt);
+    if (used == 0 || records_cnt - used >= min_free_records)
+        return;
+    char name[DEVICE_NAME_LEN];
+    dev_name_read(name);
+    erase_page(NAME_STORAGE_PAGE_ADDRESS);
+    write_start();
+    for (int n = 0; n < DEVICE_NAME_LEN / 4; n++)
+    {
+        uint32_t word = 0;
+        for (int b = 0; b < 4; b++)
+            word |= (uint32_t)(uint8_t)name[n * 4 + b] << (b * 8);
+        write_word(NAME_STORAGE_PAGE_ADDRESS + n * 4, word);
     }
     write_end();
 }

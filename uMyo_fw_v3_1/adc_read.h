@@ -112,5 +112,9 @@ typedef struct {
 
 void adc_init();
 int adc_get_data(int16_t *raw_data, float *sp_data);
+// Like adc_get_data, plus the chunk's position on the sample clock, in 8-sample chunk periods
+// since adc_init. Consecutive chunks differ by 1; a bigger step means the periods in between
+// weren't sampled (CPU halted by a flash operation) or their chunk was replaced before being read.
+int adc_get_chunk(int16_t *raw_data, uint32_t *chunk_index);
 uint32_t adc_read_battery();
 uint8_t adc_has_data();

@@ -22,6 +22,7 @@
 #include "lsm6ds3.h"
 #include "qmc7983.h"
 #include "persistent_storage.h"
+#include "uf1_s2p.h"
 
 uint8_t pin_button = 19;
 uint8_t pin_syson = 4;
@@ -40,6 +41,36 @@ int battery_low_threshold = 3200;
 
 uint8_t cr_battery_mode = 0;
 uint8_t led_out_enabled = 1;
+
+// ---- LED blink sequences without blocking the main loop (the stream must keep going) ----
+static struct
+{
+    uint8_t r, g, b, left;
+    uint16_t len_ms, period_ms;
+    uint32_t next_ms;
+} g_blink;
+
+static void blink_start(uint8_t r, uint8_t g, uint8_t b, int count, int len_ms, int period_ms, uint32_t ms)
+{
+    g_blink.r = r; g_blink.g = g; g_blink.b = b;
+    g_blink.left = (uint8_t)count;
+    g_blink.len_ms = (uint16_t)len_ms;
+    g_blink.period_ms = (uint16_t)period_ms;
+    g_blink.next_ms = ms;
+}
+
+// The muscle-level LED output (push_adc_data) holds off until the sequence is over
+static int blink_active(uint32_t ms) { return g_blink.left || (int32_t)(ms - g_blink.next_ms) < 0; }
+
+static void blink_service(uint32_t ms)
+{
+    if (!g_blink.left || (int32_t)(ms - g_blink.next_ms) < 0)
+        return;
+    leds_pulse(g_blink.r, g_blink.g, g_blink.b, 0, g_blink.len_ms);
+    g_blink.left--;
+    g_blink.next_ms += g_blink.period_ms;
+}
+
 
 uint8_t battery_level = 0;
 uint8_t packet_id = 0;
@@ -63,7 +94,15 @@ float avg_muscle_level = 0;
 static sService umyo_service;
 static sCharacteristic umyo_telem_ch;
 static sCharacteristic umyo_name_ch;
+static sCharacteristic umyo_ctrl_ch;
+// Standard services at handles below 0x30 so the uMyo handles never move
+static sService gap_service;
+static sCharacteristic gap_name_ch;
+static sCharacteristic gap_appearance_ch;
+static sService gatt_service;
+static sCharacteristic gatt_svc_changed_ch;
 static volatile uint8_t ble_services_ready = 0;
+static uint8_t ble_services_registered = 0; // urf_lib keeps pointers: register only once per boot
 
 static char g_device_name[16];
 static uint8_t g_name_sent_this_conn = 0;
@@ -77,6 +116,7 @@ typedef enum
 {
     UF1P_S1_SINGLE_LIVE = 0x00,
     UF1P_S2_SINGLE_ADV_CAL = 0x01,
+    UF1P_S2P_SINGLE_PACKED = 0x02, // S2 content, variable-size packed frames (iOS). Opt-in via FBD03.
     UF1P_M1_MULTI_RAW = 0x10,
     UF1P_M2_MULTI_REF_IMU = 0x11,
     UF1P_X1_FULL_EXPERIMENTAL = 0xF0,
@@ -85,6 +125,8 @@ typedef enum
 static uf1_profile_id_t g_phone_profile = UF1P_S1_SINGLE_LIVE;
 
 static uint32_t g_raw_next_sample = 0;
+static uint32_t g_raw_last_chunk = 0; // ADC chunk index (adc_get_chunk) of the last chunk queued
+static uint8_t g_raw_have_chunk = 0;
 
 #define RAW_CHUNK_SAMPLES 8
 #define RAW_CHUNK_QUEUE_LEN 32
@@ -112,6 +154,25 @@ volatile uint32_t dbg_old_packets = 0;
 
 volatile uint32_t dbg_aux_packets_sent = 0;
 static uint32_t g_last_aux_send_ms = 0;
+
+// S2P packed frames (format in uf1_s2p.h)
+static uint8_t g_s2p_seq = 0;
+
+// FBD03 control/status characteristic
+// Write: command bytes. Read: 16-byte status (umyo_ctrl_status_update()).
+#define UMYO_CTRL_CMD_SET_PROFILE 0x01  // 01 pp           pp: 0x00 S1, 0x01 S2, 0x02 S2P
+#define UMYO_CTRL_CMD_CONN_PARAMS 0x02  // 02 min max lat to  (u16 LE each; 1.25 ms / events / 10 ms)
+#define UMYO_CTRL_CMD_DATA_LENGTH 0x03  // 03              ask the central for LL Data Length Update
+#define UMYO_CTRL_STATUS_VERSION 0x01
+#define UMYO_CTRL_FEAT_STRICT_LL 0x01
+#define UMYO_CTRL_FEAT_S2P 0x02
+// S2P default: 15-30 ms, latency 0, 6 s - accepted by iOS under both the old (2-6 s) and the
+// current (6-18 s) Apple Accessory Design Guidelines supervision-timeout ranges
+#define UMYO_S2P_CONN_MIN 12
+#define UMYO_S2P_CONN_MAX 24
+#define UMYO_S2P_CONN_LAT 0
+#define UMYO_S2P_CONN_TO 600
+static uint32_t g_ctrl_status_ms = 0;
 
 enum param_sends
 {
@@ -393,15 +454,97 @@ static int umyo_build_telem_payload(uint8_t *out, int max_len)
     return dpos; // 15
 }
 
+static const char *UMYO_SERVICE_UUID = "93375900-F229-8B49-B397-44B5899B8601";
+
+// Scan response: complete 128-bit service UUID (lets iOS filter scanForPeripherals(withServices:)
+// in the foreground) + as much of the name as fits. AdvData itself is full (flags, name, legacy
+// manufacturer data) and stays unchanged for advertising-mode receivers.
+static void umyo_update_scan_response(void)
+{
+    uint8_t sr[31];
+    int p = 0;
+    sr[p++] = 17;   // length: type + 16
+    sr[p++] = 0x07; // Complete List of 128-bit Service UUIDs
+    ble_uuid_from_text(sr + p, (char *)UMYO_SERVICE_UUID);
+    p += 16;
+    int nlen = 0;
+    while (nlen < 15 && g_device_name[nlen])
+        nlen++;
+    int room = 31 - p - 2;
+    uint8_t type = 0x09; // Complete Local Name
+    if (nlen > room)
+    {
+        nlen = room;
+        type = 0x08; // Shortened Local Name
+    }
+    if (nlen > 0)
+    {
+        sr[p++] = nlen + 1;
+        sr[p++] = type;
+        for (int i = 0; i < nlen; i++)
+            sr[p++] = (uint8_t)g_device_name[i];
+    }
+    ble_set_scan_response_data(sr, p);
+}
+
 static void umyo_name_ch_update(void)
 {
     int nlen = 0;
     while (nlen < 15 && g_device_name[nlen])
         nlen++;
+    // a READ in the RADIO interrupt must never see half of the old and half of the new name
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     for (int i = 0; i < nlen; i++)
         umyo_name_ch.value[i] = (uint8_t)g_device_name[i];
     umyo_name_ch.value[nlen] = 0;
     umyo_name_ch.val_length = nlen + 1;
+
+    // GAP Device Name (0x2A00): same name, no terminator. iOS shows it as CBPeripheral.name.
+    for (int i = 0; i < nlen; i++)
+        gap_name_ch.value[i] = (uint8_t)g_device_name[i];
+    gap_name_ch.val_length = nlen;
+    __set_PRIMASK(primask);
+}
+
+// FBD03 read value, 16 bytes LE:
+//  [0] status version  [1] active profile  [2..3] ATT MTU  [4..5] max LL TX payload
+//  [6..7] connection interval (1.25 ms)  [8] conn-param request result (i8: -1 none, 0 ok,
+//  1 rejected, 2 not understood)  [9] features (UMYO_CTRL_FEAT_*)  [10..13] raw queue drops
+//  [14] S2P frame seq  [15] worst-case LL reply setup time in us (RX END -> reply ready; the
+//  radio transmits ~140 us after RX END, so anything near that is a timing bug; 255 = >= 255)
+static void umyo_ctrl_status_update(void)
+{
+    uint8_t v[16];
+    uint16_t mtu = ble_get_current_MTU();
+    uint16_t lltx = ble_get_max_tx_payload();
+    uint16_t ci = ble_get_conn_interval();
+    uint32_t drops = dbg_raw_queue_drops;
+    v[0] = UMYO_CTRL_STATUS_VERSION;
+    v[1] = (uint8_t)g_phone_profile;
+    v[2] = mtu & 0xFF;
+    v[3] = mtu >> 8;
+    v[4] = lltx & 0xFF;
+    v[5] = lltx >> 8;
+    v[6] = ci & 0xFF;
+    v[7] = ci >> 8;
+    v[8] = (uint8_t)(int8_t)ble_get_conn_param_result();
+    v[9] = UMYO_CTRL_FEAT_S2P;
+#if URF_BLE_LL_STRICT_ACK
+    v[9] |= UMYO_CTRL_FEAT_STRICT_LL;
+#endif
+    v[10] = drops & 0xFF;
+    v[11] = (drops >> 8) & 0xFF;
+    v[12] = (drops >> 16) & 0xFF;
+    v[13] = (drops >> 24) & 0xFF;
+    v[14] = g_s2p_seq;
+    uint32_t setup_us = ble_get_tx_setup_max_us();
+    v[15] = setup_us > 255 ? 255 : (uint8_t)setup_us;
+    __disable_irq();
+    for (int i = 0; i < 16; i++)
+        umyo_ctrl_ch.value[i] = v[i];
+    umyo_ctrl_ch.val_length = 16;
+    __enable_irq();
 }
 
 static void umyo_ble_fill_services(void)
@@ -411,13 +554,73 @@ static void umyo_ble_fill_services(void)
 
     memset(&umyo_service, 0, sizeof(umyo_service));
     memset(&umyo_telem_ch, 0, sizeof(umyo_telem_ch));
+    memset(&umyo_ctrl_ch, 0, sizeof(umyo_ctrl_ch));
+    memset(&gap_service, 0, sizeof(gap_service));
+    memset(&gap_name_ch, 0, sizeof(gap_name_ch));
+    memset(&gap_appearance_ch, 0, sizeof(gap_appearance_ch));
+    memset(&gatt_service, 0, sizeof(gatt_service));
+    memset(&gatt_svc_changed_ch, 0, sizeof(gatt_svc_changed_ch));
+
+    // Registration order must follow handle order (urf_lib discovery assumes it).
+    // GAP service 0x01-0x05
+    gap_service.handle = 0x01;
+    gap_service.type = UUID_PRIMARY_SERVICE;
+    gap_service.group_end = 0x05;
+    gap_service.uuid_16 = 0x1800;
+
+    gap_name_ch.handle = 0x02;
+    gap_name_ch.value_handle = 0x03;
+    gap_name_ch.uuid_16 = 0x2A00;
+    gap_name_ch.val_type = VALUE_TYPE_UTF8;
+    gap_name_ch.properties = CHARACTERISTIC_READ;
+
+    gap_appearance_ch.handle = 0x04;
+    gap_appearance_ch.value_handle = 0x05;
+    gap_appearance_ch.uuid_16 = 0x2A01;
+    gap_appearance_ch.val_type = VALUE_TYPE_UINT16;
+    gap_appearance_ch.properties = CHARACTERISTIC_READ;
+    gap_appearance_ch.value[0] = 0x40; // 0x0540 Generic Sensor
+    gap_appearance_ch.value[1] = 0x05;
+    gap_appearance_ch.val_length = 2;
+
+    // GATT service 0x06-0x09 with Service Changed: tells iOS the table may change (OTA),
+    // so it doesn't keep a stale cache for this unbonded device.
+    gatt_service.handle = 0x06;
+    gatt_service.type = UUID_PRIMARY_SERVICE;
+    gatt_service.group_end = 0x09;
+    gatt_service.uuid_16 = 0x1801;
+
+    gatt_svc_changed_ch.handle = 0x07;
+    gatt_svc_changed_ch.value_handle = 0x08;
+    gatt_svc_changed_ch.uuid_16 = 0x2A05;
+    gatt_svc_changed_ch.val_type = VALUE_TYPE_STRUCT;
+    gatt_svc_changed_ch.properties = CHARACTERISTIC_INDICATE;
+    gatt_svc_changed_ch.value[0] = 0x01; // affected range 0x0001-0xFFFF
+    gatt_svc_changed_ch.value[1] = 0x00;
+    gatt_svc_changed_ch.value[2] = 0xFF;
+    gatt_svc_changed_ch.value[3] = 0xFF;
+    gatt_svc_changed_ch.val_length = 4;
+    gatt_svc_changed_ch.descriptor_count = 1;
+    gatt_svc_changed_ch.descriptor_uuids[0] = 0x2902; // CCCD
+    gatt_svc_changed_ch.descriptor_handles[0] = 0x09;
+    gatt_svc_changed_ch.descriptor_values[0] = 0;
+
+    if (!ble_services_registered)
+    {
+        ble_add_service(&gap_service);
+        ble_add_characteristic(&gap_name_ch);
+        ble_add_characteristic(&gap_appearance_ch);
+        ble_add_service(&gatt_service);
+        ble_add_characteristic(&gatt_svc_changed_ch);
+    }
 
     umyo_service.handle = 0x30;
     umyo_service.type = UUID_PRIMARY_SERVICE;
     umyo_service.group_end = 0x3F;
     umyo_service.uuid_16 = 0;
-    ble_uuid_from_text(umyo_service.uuid_128, "93375900-F229-8B49-B397-44B5899B8601");
-    ble_add_service(&umyo_service);
+    ble_uuid_from_text(umyo_service.uuid_128, (char *)UMYO_SERVICE_UUID);
+    if (!ble_services_registered)
+        ble_add_service(&umyo_service);
 
     umyo_telem_ch.handle = 0x31;
     umyo_telem_ch.value_handle = 0x32;
@@ -433,7 +636,8 @@ static void umyo_ble_fill_services(void)
     umyo_telem_ch.descriptor_handles[0] = 0x33;
     umyo_telem_ch.descriptor_values[0] = 0;
 
-    ble_add_characteristic(&umyo_telem_ch);
+    if (!ble_services_registered)
+        ble_add_characteristic(&umyo_telem_ch);
 
     umyo_name_ch.handle = 0x34;
     umyo_name_ch.value_handle = 0x35;
@@ -448,12 +652,31 @@ static void umyo_ble_fill_services(void)
     umyo_name_ch.descriptor_handles[0] = 0x36;
     umyo_name_ch.descriptor_values[0] = 0;
 
-    ble_add_characteristic(&umyo_name_ch);
+    if (!ble_services_registered)
+        ble_add_characteristic(&umyo_name_ch);
     umyo_name_ch_update();
+
+    // Control / status: write commands (UMYO_CTRL_CMD_*), read link status.
+    // Android and the workbench never touch it, so they keep getting S2.
+    umyo_ctrl_ch.handle = 0x37;
+    umyo_ctrl_ch.value_handle = 0x38;
+    umyo_ctrl_ch.uuid_16 = 0;
+    ble_uuid_from_text(umyo_ctrl_ch.uuid_128, "FC7A850D-C1A5-F61F-0DA7-9995621FBD03");
+    umyo_ctrl_ch.val_type = VALUE_TYPE_STRUCT;
+    umyo_ctrl_ch.properties = CHARACTERISTIC_READ | CHARACTERISTIC_WRITE | CHARACTERISTIC_WRITE_NO_RESP;
+    umyo_ctrl_ch.descriptor_count = 0;
+    if (!ble_services_registered)
+        ble_add_characteristic(&umyo_ctrl_ch);
+    umyo_ctrl_status_update();
+
+    // urf_lib keeps pointers to these structs, and switch_to_ble() runs on every mode change:
+    // registering again would duplicate every service and characteristic in discovery.
+    ble_services_registered = 1;
 
     umyo_service.char_idx[0] = umyo_telem_ch.mem_idx;
     umyo_service.char_idx[1] = umyo_name_ch.mem_idx;
-    umyo_service.char_count = 2;
+    umyo_service.char_idx[2] = umyo_ctrl_ch.mem_idx;
+    umyo_service.char_count = 3;
 
     ble_services_ready = 1;
 }
@@ -545,6 +768,100 @@ static int build_aux26_payload(uint8_t *out, int max_len)
     return pos; // 26
 }
 
+static void umyo_ctrl_handle_command(const uint8_t *cmd, int len)
+{
+    if (len < 1)
+        return;
+    if (cmd[0] == UMYO_CTRL_CMD_SET_PROFILE && len >= 2)
+    {
+        uint8_t p = cmd[1];
+        if (p != UF1P_S1_SINGLE_LIVE && p != UF1P_S2_SINGLE_ADV_CAL && p != UF1P_S2P_SINGLE_PACKED)
+            return;
+        if (p != g_phone_profile)
+        {
+            g_phone_profile = (uf1_profile_id_t)p;
+            g_s2p_seq = 0;
+        }
+        if (p == UF1P_S2P_SINGLE_PACKED)
+        {
+            // S2P wants long LL packets and an interval the central would not pick by itself
+            // (iOS apps can't choose one: only the peripheral can ask)
+            ble_request_data_length();
+            ble_request_conn_params(UMYO_S2P_CONN_MIN, UMYO_S2P_CONN_MAX, UMYO_S2P_CONN_LAT, UMYO_S2P_CONN_TO);
+        }
+        return;
+    }
+    if (cmd[0] == UMYO_CTRL_CMD_CONN_PARAMS && len >= 9)
+    {
+        uint16_t a = cmd[1] | (cmd[2] << 8);
+        uint16_t b = cmd[3] | (cmd[4] << 8);
+        uint16_t c = cmd[5] | (cmd[6] << 8);
+        uint16_t d = cmd[7] | (cmd[8] << 8);
+        ble_request_conn_params(a, b, c, d);
+        return;
+    }
+    if (cmd[0] == UMYO_CTRL_CMD_DATA_LENGTH)
+        ble_request_data_length();
+}
+
+// S2P: build the frame just before the next connection event instead of right after the previous
+// one went out, so it carries the freshest samples (saves up to one interval of latency). The hop
+// runs ~0.7 ms before the anchor and the central's packet arrives ~0.8 ms after it.
+static int s2p_build_now(int queued, int max_chunks)
+{
+    uint32_t iv_us = (uint32_t)ble_get_conn_interval() * 1250;
+    if (iv_us == 0 || queued >= max_chunks)
+        return 1; // frame is full anyway
+    uint32_t since_hop = micros() - ble_get_hop_time_mcs();
+    return since_hop < 600 || since_hop + 2500 >= iv_us || since_hop > iv_us + 1000;
+}
+
+// Chunks at the queue tail, at most max, whose sample indexes follow each other. A packet
+// carries one index for all its chunks, so it ends at a gap (time the ADC didn't sample, or a
+// chunk lost before it was queued: see push_adc_data).
+static int raw_q_consecutive(int max)
+{
+    int n = 0;
+    uint8_t idx = g_raw_q_tail;
+    uint32_t expect = g_raw_q_tsrc[idx];
+    while (n < g_raw_q_count && n < max && g_raw_q_tsrc[idx] == expect)
+    {
+        expect += RAW_CHUNK_SAMPLES;
+        n++;
+        idx++;
+        if (idx >= RAW_CHUNK_QUEUE_LEN)
+            idx = 0;
+    }
+    return n;
+}
+
+// Raw packet body: u32 index of the first sample, then n chunks taken off the queue.
+// Returns its length (4 + 16 n).
+static int raw_q_put_packet(uint8_t *out, int n)
+{
+    uint32_t base_tsrc = g_raw_q_tsrc[g_raw_q_tail];
+    out[0] = (base_tsrc) & 0xFF;
+    out[1] = (base_tsrc >> 8) & 0xFF;
+    out[2] = (base_tsrc >> 16) & 0xFF;
+    out[3] = (base_tsrc >> 24) & 0xFF;
+    int pos = 4;
+    for (int c = 0; c < n; c++)
+    {
+        for (int i = 0; i < RAW_CHUNK_SAMPLES; i++)
+        {
+            int16_t s = g_raw_q_samples[g_raw_q_tail][i];
+            out[pos++] = s & 0xFF;
+            out[pos++] = (s >> 8) & 0xFF;
+        }
+        g_raw_q_tail++;
+        if (g_raw_q_tail >= RAW_CHUNK_QUEUE_LEN)
+            g_raw_q_tail = 0;
+        if (g_raw_q_count > 0)
+            g_raw_q_count--;
+    }
+    return pos;
+}
+
 static int umyo_ble_conn_tick(uint32_t now_ms)
 {
     dbg_tick_calls++;
@@ -576,64 +893,107 @@ static int umyo_ble_conn_tick(uint32_t now_ms)
     // Profiles:
     // S1 -> 60-byte notify (raw3 + QUAT)
     // S2 -> 52-byte raw3 notify + 26-byte aux notify
+    //
+    // A notification carries at most ATT_MTU-3 bytes (the stack truncates anything longer).
+    // If the central never raised the MTU, S1 falls back to S2, and S2 sends fewer chunks per
+    // raw packet (20 / 36 bytes, which receivers already parse) and drops aux26 below MTU 29.
+    int cap = ble_get_current_MTU() - 3;
+    uf1_profile_id_t prof = g_phone_profile;
+    if (prof == UF1P_S1_SINGLE_LIVE && cap < 60)
+        prof = UF1P_S2_SINGLE_ADV_CAL;
 
-    if (g_phone_profile == UF1P_S1_SINGLE_LIVE)
+    if (prof == UF1P_S1_SINGLE_LIVE)
     {
         // S1 packet (single-sensor live mode): raw3 + QUAT (60 bytes)
-        if (g_raw_q_count < 3)
+        int n = raw_q_consecutive(3);
+        if (n < 3 && n == g_raw_q_count)
         {
             dbg_ret_s1_need_more++;
             return 0;
         }
 
+        // n < 3 with more queued: a gap follows, and those n chunks go out as a short raw
+        // packet (20 / 36 bytes, the S2 format; receivers tell them apart by length)
         uint8_t tmp[60];
-        uint32_t base_tsrc = g_raw_q_tsrc[g_raw_q_tail];
-
-        tmp[0] = (base_tsrc) & 0xFF;
-        tmp[1] = (base_tsrc >> 8) & 0xFF;
-        tmp[2] = (base_tsrc >> 16) & 0xFF;
-        tmp[3] = (base_tsrc >> 24) & 0xFF;
-
-        int pos = 4;
-
-        for (int c = 0; c < 3; c++)
+        int pos = raw_q_put_packet(tmp, n);
+        if (n == 3)
         {
-            uint8_t idx = g_raw_q_tail;
-
-            for (int i = 0; i < RAW_CHUNK_SAMPLES; i++)
-            {
-                int16_t s = g_raw_q_samples[idx][i];
-                tmp[pos++] = s & 0xFF;
-                tmp[pos++] = (s >> 8) & 0xFF;
-            }
-
-            g_raw_q_tail++;
-            if (g_raw_q_tail >= RAW_CHUNK_QUEUE_LEN)
-                g_raw_q_tail = 0;
-
-            if (g_raw_q_count > 0)
-                g_raw_q_count--;
+            pos = append_quat_le_i16(tmp, pos, sizeof(tmp));
+            dbg_s1_packets++;
         }
-
-        pos = append_quat_le_i16(tmp, pos, sizeof(tmp));
 
         for (int i = 0; i < pos; i++)
             umyo_telem_ch.value[i] = tmp[i];
 
         umyo_telem_ch.val_length = pos; // notify payload length
         umyo_telem_ch.changed = 1;
-        dbg_raw_chunks_sent += 3;
-        dbg_s1_packets++;
+        dbg_raw_chunks_sent += n;
         return 1;
     }
 
-    if (g_phone_profile == UF1P_S2_SINGLE_ADV_CAL)
+    if (prof == UF1P_S2P_SINGLE_PACKED)
+    {
+        // One variable-size frame per connection event: every queued EMG chunk that fits,
+        // plus aux26 when 40 ms have passed. Format: uf1_s2p.h.
+        int lim = s2p_frame_limit(ble_get_current_MTU(), ble_get_max_tx_payload());
+        if (lim < S2P_HEADER_LEN + S2P_CHUNK_BYTES)
+            return 0; // MTU exchange / data length update not done yet
+
+        int with_aux = ((now_ms - g_last_aux_send_ms) >= 40) && lim >= S2P_MIN_FRAME;
+        int max_chunks = s2p_max_chunks(lim, with_aux);
+        if (!s2p_build_now(g_raw_q_count, max_chunks))
+            return 0;
+
+        // Consecutive chunks only: the frame has one index for all of them
+        int n = raw_q_consecutive(max_chunks);
+        if (n == 0 && !with_aux)
+            return 0;
+
+        uint8_t tmp[S2P_MAX_FRAME];
+        uint32_t first = n ? g_raw_q_tsrc[g_raw_q_tail] : g_raw_next_sample;
+        int pos = s2p_put_header(tmp, with_aux ? S2P_FLAG_AUX : 0, g_s2p_seq, (uint8_t)n, first);
+        for (int c = 0; c < n; c++)
+        {
+            pos = s2p_put_chunk(tmp, pos, g_raw_q_samples[g_raw_q_tail]);
+            g_raw_q_tail++;
+            if (g_raw_q_tail >= RAW_CHUNK_QUEUE_LEN)
+                g_raw_q_tail = 0;
+            if (g_raw_q_count > 0)
+                g_raw_q_count--;
+        }
+        if (with_aux)
+        {
+            if (build_aux26_payload(tmp + pos, S2P_AUX_LEN) == S2P_AUX_LEN)
+            {
+                pos += S2P_AUX_LEN;
+                g_last_aux_send_ms = now_ms;
+                dbg_aux_packets_sent++;
+            }
+            else
+                tmp[1] &= ~S2P_FLAG_AUX;
+        }
+        if (pos == S2P_HEADER_LEN)
+            return 0;
+
+        for (int i = 0; i < pos; i++)
+            umyo_telem_ch.value[i] = tmp[i];
+        umyo_telem_ch.val_length = pos;
+        umyo_telem_ch.changed = 1;
+        g_s2p_seq++;
+        dbg_raw_chunks_sent += n;
+        return 1;
+    }
+
+    if (prof == UF1P_S2_SINGLE_ADV_CAL)
     {
         // S2 raw packet: raw3 only (52 bytes)
         // S2 aux packet: IMU + MAG + QUAT (26 bytes)
         // Aux26 deadline checked first — guarantees QUAT/IMU rate under any EMG load.
         // EMG sends on all remaining ticks.
-        if ((now_ms - g_last_aux_send_ms) >= 40)
+        int raw_chunks = (cap - 4) / RAW_CHUNK_SAMPLES / 2;
+        if (raw_chunks > 3)
+            raw_chunks = 3;
+        if (cap >= 26 && (now_ms - g_last_aux_send_ms) >= 40)
         {
             uint8_t tmp[26];
             int pos = build_aux26_payload(tmp, sizeof(tmp));
@@ -650,43 +1010,19 @@ static int umyo_ble_conn_tick(uint32_t now_ms)
             }
         }
 
-        if (g_raw_q_count >= 3)
+        // raw_chunks consecutive chunks, or fewer when a gap follows them (20 / 36 bytes)
+        int n = raw_chunks >= 1 ? raw_q_consecutive(raw_chunks) : 0;
+        if (n == raw_chunks || (n > 0 && g_raw_q_count > n))
         {
             uint8_t tmp[52];
-            uint32_t base_tsrc = g_raw_q_tsrc[g_raw_q_tail];
-
-            tmp[0] = (base_tsrc) & 0xFF;
-            tmp[1] = (base_tsrc >> 8) & 0xFF;
-            tmp[2] = (base_tsrc >> 16) & 0xFF;
-            tmp[3] = (base_tsrc >> 24) & 0xFF;
-
-            int pos = 4;
-
-            for (int c = 0; c < 3; c++)
-            {
-                uint8_t idx = g_raw_q_tail;
-
-                for (int i = 0; i < RAW_CHUNK_SAMPLES; i++)
-                {
-                    int16_t s = g_raw_q_samples[idx][i];
-                    tmp[pos++] = s & 0xFF;
-                    tmp[pos++] = (s >> 8) & 0xFF;
-                }
-
-                g_raw_q_tail++;
-                if (g_raw_q_tail >= RAW_CHUNK_QUEUE_LEN)
-                    g_raw_q_tail = 0;
-
-                if (g_raw_q_count > 0)
-                    g_raw_q_count--;
-            }
+            int pos = raw_q_put_packet(tmp, n);
 
             for (int i = 0; i < pos; i++)
                 umyo_telem_ch.value[i] = tmp[i];
 
-            umyo_telem_ch.val_length = pos; // 52
+            umyo_telem_ch.val_length = pos; // 52 (20 / 36 below MTU 55 or before a gap)
             umyo_telem_ch.changed = 1;
-            dbg_raw_chunks_sent += 3;
+            dbg_raw_chunks_sent += n;
             return 1;
         }
 
@@ -701,40 +1037,10 @@ static int umyo_ble_conn_tick(uint32_t now_ms)
         return 0;
     }
 
-    uint8_t chunk_count = 1;
-    if (g_raw_q_count >= 3)
-        chunk_count = 3;
-    else if (g_raw_q_count >= 2)
-        chunk_count = 2;
+    uint8_t chunk_count = raw_q_consecutive(3);
 
     uint8_t tmp[52];
-    uint32_t base_tsrc = g_raw_q_tsrc[g_raw_q_tail];
-
-    tmp[0] = (base_tsrc) & 0xFF;
-    tmp[1] = (base_tsrc >> 8) & 0xFF;
-    tmp[2] = (base_tsrc >> 16) & 0xFF;
-    tmp[3] = (base_tsrc >> 24) & 0xFF;
-
-    int pos = 4;
-
-    for (int c = 0; c < chunk_count; c++)
-    {
-        uint8_t idx = g_raw_q_tail;
-
-        for (int i = 0; i < RAW_CHUNK_SAMPLES; i++)
-        {
-            int16_t s = g_raw_q_samples[idx][i];
-            tmp[pos++] = s & 0xFF;
-            tmp[pos++] = (s >> 8) & 0xFF;
-        }
-
-        g_raw_q_tail++;
-        if (g_raw_q_tail >= RAW_CHUNK_QUEUE_LEN)
-            g_raw_q_tail = 0;
-
-        if (g_raw_q_count > 0)
-            g_raw_q_count--;
-    }
+    int pos = raw_q_put_packet(tmp, chunk_count);
 
     for (int i = 0; i < pos; i++)
         umyo_telem_ch.value[i] = tmp[i];
@@ -856,10 +1162,20 @@ float noise60_c = 0;                        // cos part of amplitude of 60 hz wa
 
 int push_adc_data()
 {
-    if (adc_get_data(emg_raw, emg_sp_data))
+    uint32_t chunk;
+    if (adc_get_chunk(emg_raw, &chunk))
     {
         // Queue the latest 8 raw EMG samples for BLE GATT raw notify mode
         {
+            // The sample index follows real time: chunk periods the ADC didn't sample (a flash
+            // operation halted the CPU) or whose chunk was replaced before this loop read it
+            // leave the same gap in the index, instead of the stream silently skipping that time
+            uint32_t step = chunk - g_raw_last_chunk;
+            if (g_raw_have_chunk && step > 1 && step < 0x10000)
+                g_raw_next_sample += (step - 1) * RAW_CHUNK_SAMPLES;
+            g_raw_last_chunk = chunk;
+            g_raw_have_chunk = 1;
+
             uint8_t idx = g_raw_q_head;
 
             g_raw_q_tsrc[idx] = g_raw_next_sample;
@@ -1013,7 +1329,7 @@ int push_adc_data()
             if (g_chan > 255)
                 g_chan = 255;
 
-            if (led_out_enabled)
+            if (led_out_enabled && !blink_active(millis()))
             {
                 if (!cr_battery_mode)
                     leds_pulse(0, g_chan, b_chan, d_val, 252);
@@ -1153,6 +1469,7 @@ void switch_to_ble()
     g_raw_q_tail = 0;
     g_raw_q_count = 0;
     g_raw_next_sample = 0;
+    g_raw_have_chunk = 0;
 
     dbg_raw_chunks_pushed = 0;
     dbg_raw_chunks_sent = 0;
@@ -1176,15 +1493,19 @@ void switch_to_ble()
     memset(&umyo_service, 0, sizeof(umyo_service));
     memset(&umyo_telem_ch, 0, sizeof(umyo_telem_ch));
     memset(&umyo_name_ch, 0, sizeof(umyo_name_ch));
+    memset(&umyo_ctrl_ch, 0, sizeof(umyo_ctrl_ch));
 
     ble_init_radio();
-    ble_update_our_mtu(64);
+    // Upper bound offered in Exchange MTU; the central's request decides (Android asks 64,
+    // so it still gets 64). Capped by URF_BLE_ATT_MAX_MTU in the Makefile.
+    ble_update_our_mtu(247);
 
     uint8_t mac[6];
     umyo_get_ble_mac(mac);
     ble_set_our_mac(mac);
 
     umyo_ble_fill_services();
+    umyo_update_scan_response();
 
     for (int x = 0; x < 3; x++)
     {
@@ -1334,16 +1655,202 @@ void process_btn_read()
             dev_state.fields.zero_wz_packed = gz;
             dev_state_changed = 1;
             dev_state_changed_time = millis();
-            for (int x = 0; x < 20; x++)
-            {
-                leds_pulse(255, 255, 0, 0, 150);
-                NRF_WDT->RR[0] = 0x6E524635; // reload watchdog
-                delay_ms(300);
-            }
+            blink_start(255, 255, 0, 20, 150, 300, millis()); // was a 6 s blocking loop
         }
         else
             process_radio_switch();
         short_press_pending = 0;
+    }
+}
+
+// ---- flash writes vs. the radio ----
+// The CPU halts during NVMC writes and erases (nRF52832 PS: up to 338 us per word, 89.7 ms per
+// page erase), and every interrupt waits. In the middle of a connection event that means a reply
+// sent from the wrong buffer; over a whole event it means missed hops and a broken channel
+// sequence. So flash work waits until the BLE stack says the radio can do without the CPU.
+#define FLASH_RECORD_WRITE_US (4 * 338 + 100) // one 16-byte record, worst case
+#define FLASH_PAGE_ERASE_US 90000
+static uint8_t g_name_persist_pending = 0;
+
+// 1 = go ahead, with interrupts off until flash_op_end(): nothing can start a radio activity
+// between the check and the flash operation (the CPU halts during it anyway)
+static uint32_t g_flash_primask;
+static int flash_op_begin(int needs_erase)
+{
+    g_flash_primask = __get_PRIMASK();
+    __disable_irq();
+    if (radio_mode != radio_mode_ble) // nRF24 modes: no timing contract with a central
+        return 1;
+#ifdef UMYO_FLASH_UNGATED // simulator A/B only (sim/Makefile "ungated"): write whenever asked, like v3.1.1
+    return 1;
+#endif
+    if (ble_prepare_cpu_stall(FLASH_RECORD_WRITE_US + (needs_erase ? FLASH_PAGE_ERASE_US : 0)))
+        return 1;
+    __set_PRIMASK(g_flash_primask);
+    return 0;
+}
+static void flash_op_end(void) { __set_PRIMASK(g_flash_primask); }
+
+// Stored calibration/mode and device name, before the radio starts (main(); the simulator too)
+static void load_persistent_state(void)
+{
+    // Erase nearly full storage pages now, while the radio is off: an erase stalls the CPU for up
+    // to 90 ms, which a running BLE connection can't survive (see flash_op_begin)
+    state_compact(64);
+    dev_name_compact(64);
+    dev_state = read_current_state();
+
+    dev_name_read(g_device_name);
+    if (g_device_name[0] == '\0')
+    {
+        // Generate default name from last 2 variable MAC bytes
+        uint8_t mac[6];
+        umyo_get_ble_mac(mac);
+        int pos = 0;
+        const char *prefix = "uMyo-";
+        while (*prefix) g_device_name[pos++] = *prefix++;
+        const char hex[] = "0123456789ABCDEF";
+        g_device_name[pos++] = hex[(mac[3] >> 4) & 0xF];
+        g_device_name[pos++] = hex[mac[3] & 0xF];
+        g_device_name[pos++] = hex[(mac[4] >> 4) & 0xF];
+        g_device_name[pos++] = hex[mac[4] & 0xF];
+        g_device_name[pos] = '\0';
+    }
+}
+
+// Gyro zero-offset check 20 s after boot, persistence of calibration and name. Runs every
+// main-loop pass in every radio mode (the simulator runs it too).
+static uint8_t zerow_test_passed = 0;
+static void housekeeping_service(uint32_t ms)
+{
+    blink_service(ms);
+    if (!zerow_test_passed && ms > 20000)
+    {
+        if (lsm_get_zero_test_result()) // test passed
+        {
+            uint8_t gx, gy, gz;
+            lsm_get_zero_offsets_packed(&gx, &gy, &gz);
+            int dx = dev_state.fields.zero_wx_packed - gx;
+            int dy = dev_state.fields.zero_wy_packed - gy;
+            int dz = dev_state.fields.zero_wz_packed - gz;
+            dx *= dx;
+            dy *= dy;
+            dz *= dz;
+            if (dx > 1 || dy || dz > 1)
+            {
+                dev_state.fields.zero_wx_packed = gx;
+                dev_state.fields.zero_wy_packed = gy;
+                dev_state.fields.zero_wz_packed = gz;
+                lsm_set_zero_offsets_packed(gx, gy, gz);
+                dev_state_changed = 1;
+                dev_state_changed_time = ms - 10001; // persist at the next safe moment (below)
+            }
+            gyro_calibration_success = 1;
+            blink_start(255, 255, 0, 3, 150, 300, ms); // was 3 pulses with a blocking 300 ms delay
+            gyro_calibration_end_time = ms + 900;      // when the blinking ends, as before
+        }
+        zerow_test_passed = 1;
+    }
+    if (dev_state_changed && ms - dev_state_changed_time > 10000 && flash_op_begin(state_write_needs_erase()))
+    {
+        update_current_state(dev_state);
+        dev_state_changed = 0;
+        flash_op_end();
+    }
+    else if (g_name_persist_pending && flash_op_begin(dev_name_write_needs_erase()))
+    {
+        dev_name_write(g_device_name); // only the main loop changes g_device_name
+        g_name_persist_pending = 0;
+        flash_op_end();
+    }
+}
+
+// BLE-mode part of the main loop: advertising refresh while disconnected, GATT
+// bookkeeping and streaming while connected. Separate function so sim/ can drive it.
+static void ble_mode_service(uint32_t ms)
+{
+    if (!ble_get_conn_state())
+    {
+        g_name_sent_this_conn = 0;
+        // Every connection starts in S2 (what Android and the workbench expect)
+        g_phone_profile = UF1P_S2_SINGLE_ADV_CAL;
+        g_s2p_seq = 0;
+        if (unsent_cnt > 0)
+        {
+            if (prepare_and_send_BLE())
+                unsent_cnt = 0;
+        }
+    }
+    // Connected BLE streaming must tick unconditionally while GATT is active.
+    // Do not gate this by unsent_cnt: connected mode uses notify flow, and
+    // gating here can make notifications appear enabled while no data is sent.
+    else
+    {
+        // Persist name written by Android
+        if (umyo_name_ch.had_write)
+        {
+            // Only the bytes the client wrote: a name shorter than the old one without a
+            // terminator (nRF Connect, most apps) must not keep the old name's tail
+            char new_name[16];
+            __disable_irq();
+            int len = umyo_name_ch.val_length;
+            if (len > 15)
+                len = 15;
+            if (len < 0)
+                len = 0;
+            for (int i = 0; i < len; i++)
+                new_name[i] = (char)umyo_name_ch.value[i];
+            umyo_name_ch.had_write = 0; // with interrupts off: a write landing now isn't lost
+            __enable_irq();
+            int n = 0;
+            while (n < len && new_name[n] != '\0') // the terminator is optional
+                n++;
+            int ok = n > 0; // printable ASCII only, at least one character
+            for (int i = 0; i < n; i++)
+                if ((uint8_t)new_name[i] < 0x20 || (uint8_t)new_name[i] > 0x7E)
+                    ok = 0;
+            if (ok)
+            {
+                for (int i = 0; i < 16; i++)
+                    g_device_name[i] = i < n ? new_name[i] : '\0';
+                g_name_persist_pending = 1; // written to flash by housekeeping_service()
+                umyo_update_scan_response();
+            }
+            umyo_name_ch_update(); // the characteristic shows the stored name, also after a rejected write
+        }
+
+        // FBD03 control writes (iOS app selects S2P here)
+        if (umyo_ctrl_ch.had_write)
+        {
+            uint8_t cmd[24];
+            int clen;
+            __disable_irq();
+            clen = umyo_ctrl_ch.val_cached_length;
+            if (clen > (int)sizeof(cmd))
+                clen = sizeof(cmd);
+            for (int i = 0; i < clen; i++)
+                cmd[i] = umyo_ctrl_ch.value_write_cache[i];
+            umyo_ctrl_ch.had_write = 0;
+            __enable_irq();
+            umyo_ctrl_handle_command(cmd, clen);
+            umyo_ctrl_status_update();
+            g_ctrl_status_ms = ms;
+        }
+        else if (ms - g_ctrl_status_ms >= 250)
+        {
+            umyo_ctrl_status_update();
+            g_ctrl_status_ms = ms;
+        }
+
+        // One-shot: notify name to Android on first connection
+        if (umyo_name_ch.descriptor_values[0] && !g_name_sent_this_conn && !umyo_name_ch.changed)
+        {
+            umyo_name_ch_update();
+            umyo_name_ch.changed = 1;
+            g_name_sent_this_conn = 1;
+        }
+
+        umyo_ble_conn_tick(ms);
     }
 }
 
@@ -1378,24 +1885,7 @@ int main(void)
     NRF_WDT->RR[0] = 0x6E524635; // reload watchdog
     //	star_init(21, 1000, 2000, 0);
 
-    dev_state = read_current_state();
-
-    dev_name_read(g_device_name);
-    if (g_device_name[0] == '\0')
-    {
-        // Generate default name from last 2 variable MAC bytes
-        uint8_t mac[6];
-        umyo_get_ble_mac(mac);
-        int pos = 0;
-        const char *prefix = "uMyo-";
-        while (*prefix) g_device_name[pos++] = *prefix++;
-        const char hex[] = "0123456789ABCDEF";
-        g_device_name[pos++] = hex[(mac[3] >> 4) & 0xF];
-        g_device_name[pos++] = hex[mac[3] & 0xF];
-        g_device_name[pos++] = hex[(mac[4] >> 4) & 0xF];
-        g_device_name[pos++] = hex[mac[4] & 0xF];
-        g_device_name[pos] = '\0';
-    }
+    load_persistent_state();
 
     if (dev_state.fields.radio_mode == radio_mode_ble)
         radio_mode = radio_mode_ble;
@@ -1435,8 +1925,6 @@ int main(void)
 
     star_set_id(unit_id);
 
-    uint8_t zerow_test_passed = 0;
-
     NRF_WDT->RR[0] = 0x6E524635; // reload watchdog
     delay_ms(50);                // make sure battery was checked
     battery_mv = adc_read_battery();
@@ -1458,55 +1946,7 @@ int main(void)
         //		low_power_cycle();
         uint32_t ms = millis();
 
-        if (!zerow_test_passed)
-        {
-            if (ms > 20000)
-            {
-                if (lsm_get_zero_test_result()) // test passed
-                {
-                    uint8_t gx, gy, gz;
-                    lsm_get_zero_offsets_packed(&gx, &gy, &gz);
-                    int need_upd = 0;
-                    int dx, dy, dz;
-                    dx = dev_state.fields.zero_wx_packed - gx;
-                    dy = dev_state.fields.zero_wy_packed - gy;
-                    dz = dev_state.fields.zero_wz_packed - gz;
-                    dx *= dx;
-                    dy *= dy;
-                    dz *= dz;
-                    if (dx > 1 || dy || dz > 1)
-                        need_upd = 1;
-                    gyro_calibration_success = 1;
-                    if (need_upd)
-                    {
-                        dev_state.fields.zero_wx_packed = gx;
-                        dev_state.fields.zero_wy_packed = gy;
-                        dev_state.fields.zero_wz_packed = gz;
-                        lsm_set_zero_offsets_packed(dev_state.fields.zero_wx_packed, dev_state.fields.zero_wy_packed, dev_state.fields.zero_wz_packed);
-                        update_current_state(dev_state);
-                    }
-                    if (gyro_calibration_success)
-                    {
-                        for (int x = 0; x < 3; x++)
-                        {
-                            leds_pulse(255, 255, 0, 0, 150);
-                            NRF_WDT->RR[0] = 0x6E524635; // reload watchdog
-                            delay_ms(300);
-                        }
-                        gyro_calibration_end_time = millis();
-                    }
-                }
-                zerow_test_passed = 1;
-            }
-        }
-        if (dev_state_changed)
-        {
-            if (ms - dev_state_changed_time > 10000)
-            {
-                update_current_state(dev_state);
-                dev_state_changed = 0;
-            }
-        }
+        housekeeping_service(ms);
 
         if (magnetic_calibration_started)
         {
@@ -1534,12 +1974,7 @@ int main(void)
                 dev_state.fields.magn_maxz = mcal_maxz;
                 dev_state_changed = 1;
                 dev_state_changed_time = millis();
-                for (int x = 0; x < 10; x++)
-                {
-                    leds_pulse(0, 255, 255, 0, 150);
-                    NRF_WDT->RR[0] = 0x6E524635; // reload watchdog
-                    delay_ms(300);
-                }
+                blink_start(0, 255, 255, 10, 150, 300, millis()); // was a 3 s blocking loop
             }
         }
 
@@ -1598,52 +2033,7 @@ int main(void)
             }
         }
         if (radio_mode == radio_mode_ble)
-        {
-            if (!ble_get_conn_state())
-            {
-                g_name_sent_this_conn = 0;
-                if (unsent_cnt > 0)
-                {
-                    if (prepare_and_send_BLE())
-                        unsent_cnt = 0;
-                }
-            }
-            // Connected BLE streaming must tick unconditionally while GATT is active.
-            // Do not gate this by unsent_cnt: connected mode uses notify flow, and
-            // gating here can make notifications appear enabled while no data is sent.
-            else
-            {
-                // Persist name written by Android
-                if (umyo_name_ch.had_write)
-                {
-                    char new_name[16];
-                    __disable_irq();
-                    for (int i = 0; i < 16; i++)
-                        new_name[i] = (char)umyo_name_ch.value[i];
-                    __enable_irq();
-                    umyo_name_ch.had_write = 0;
-                    new_name[15] = '\0';
-                    // Require at least one printable ASCII character
-                    if ((uint8_t)new_name[0] >= 0x20 && (uint8_t)new_name[0] <= 0x7E)
-                    {
-                        for (int i = 0; i < 16; i++)
-                            g_device_name[i] = new_name[i];
-                        dev_name_write(g_device_name);
-                        umyo_name_ch_update();
-                    }
-                }
-
-                // One-shot: notify name to Android on first connection
-                if (umyo_name_ch.descriptor_values[0] && !g_name_sent_this_conn && !umyo_name_ch.changed)
-                {
-                    umyo_name_ch_update();
-                    umyo_name_ch.changed = 1;
-                    g_name_sent_this_conn = 1;
-                }
-
-                umyo_ble_conn_tick(ms);
-            }
-        }
+            ble_mode_service(ms);
         //		if((ms%1000) == 499) leds_pulse(0, 255*(!had_adc), 255*had_adc, 10), had_adc = 0;
     }
 }
